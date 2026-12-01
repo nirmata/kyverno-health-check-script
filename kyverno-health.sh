@@ -5,6 +5,11 @@
 # Usage:  ./kyverno-health.sh [namespace] [--html]
 #         CERT_WARN_DAYS=14 ./kyverno-health.sh prod-kyverno --html
 #
+# Aurora/TimescaleDB secret (default: "timescaledb" in namespace):
+#   Keys: TIMESCALE_DB_HOST, TIMESCALE_DB_NAME,
+#         TIMESCALE_DB_USERNAME, TIMESCALE_DB_PASSWORD
+#   Override: AURORA_SECRET_NAME=my-secret ./kyverno-health.sh
+#
 # Output: JSON to stdout (default); HTML report file with --html.
 #         Progress always goes to stderr.
 # Exit:   0 = all pass  |  1 = any warn  |  2 = any fail
@@ -15,6 +20,7 @@ set -uo pipefail
 NAMESPACE="kyverno"
 HTML_MODE=false
 CERT_WARN_DAYS="${CERT_WARN_DAYS:-30}"
+AURORA_SECRET_NAME="${AURORA_SECRET_NAME:-timescaledb}"
 TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 for _arg in "$@"; do
@@ -113,71 +119,270 @@ check_pods() {
     '{check:"pods", status:$s, deployments:$items}'
 }
 
-# ── 2. ETCD (Enterprise-specific) ─────────────────────────
-check_etcd() {
-  log "Checking etcd..."
-  local sts_name="kyverno-etcd"
+# ── 2. AURORA / TIMESCALEDB ────────────────────────────────
+# Reads creds from the K8s secret (default: "timescaledb") and runs
+# pg_isready + a lightweight SQL check via kubectl exec into the
+# policies-service pod (avoids needing network access from the host).
+check_aurora() {
+  log "Checking Aurora / TimescaleDB..."
+  local overall="pass" checks="[]"
 
-  local raw
-  raw=$(kubectl get statefulset "$sts_name" -n "$NAMESPACE" -o json 2>/dev/null || true)
-  if [[ -z "$raw" ]]; then
-    jq -n '{check:"etcd", status:"fail",
-            reason:"kyverno-etcd StatefulSet not found in namespace"}'
+  # ── 2a. Secret exists and has all required keys ──
+  local secret_raw
+  secret_raw=$(kubectl get secret "$AURORA_SECRET_NAME" -n "$NAMESPACE" -o json 2>/dev/null || true)
+
+  local secret_status="pass" secret_reason=""
+  if [[ -z "$secret_raw" ]]; then
+    secret_status="fail"
+    secret_reason="secret '$AURORA_SECRET_NAME' not found in namespace $NAMESPACE"
+    overall="fail"
+  else
+    local missing_keys=""
+    for key in TIMESCALE_DB_HOST TIMESCALE_DB_NAME TIMESCALE_DB_USERNAME TIMESCALE_DB_PASSWORD; do
+      local val
+      val=$(echo "$secret_raw" | jq -r --arg k "$key" '.data[$k] // empty')
+      [[ -z "$val" ]] && missing_keys="${missing_keys}${key} "
+    done
+    if [[ -n "$missing_keys" ]]; then
+      secret_status="warn"
+      secret_reason="missing keys: ${missing_keys% }"
+      overall=$(merge_status "$overall" "warn")
+    fi
+  fi
+
+  checks=$(jq -n --argjson a "$checks" \
+    --arg st "$secret_status" --arg sn "$AURORA_SECRET_NAME" --arg re "$secret_reason" \
+    '$a + [{check:"secret", secret_name:$sn, status:$st,
+             reason:(if $re=="" then null else $re end)}]')
+
+  # ── 2b. Extract connection details (base64-decode from secret) ──
+  local db_host db_name db_user db_pass
+  db_host=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_HOST // ""' | base64 -d 2>/dev/null || true)
+  db_name=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_NAME // ""' | base64 -d 2>/dev/null || true)
+  db_user=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_USERNAME // ""' | base64 -d 2>/dev/null || true)
+  db_pass=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_PASSWORD // ""' | base64 -d 2>/dev/null || true)
+
+  # ── 2c. Reachability — pg_isready via exec into policies pod ──
+  local reach_status="pass" reach_reason="" pg_host_port=""
+  if [[ -n "$db_host" ]]; then
+    # Find a running policies-service pod to exec into
+    local exec_pod
+    exec_pod=$(kubectl get pods -n "$NAMESPACE" \
+      -l "app.kubernetes.io/name=policies,app.kubernetes.io/component=policies" \
+      --field-selector status.phase=Running \
+      -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+
+    # Fallback: any pod that has psql or pg_isready
+    if [[ -z "$exec_pod" ]]; then
+      exec_pod=$(kubectl get pods -n "$NAMESPACE" \
+        -l "nirmata.io/component=policies" \
+        --field-selector status.phase=Running \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    fi
+
+    if [[ -n "$exec_pod" ]]; then
+      local pg_rc
+      pg_rc=$(kubectl exec "$exec_pod" -n "$NAMESPACE" -- \
+        sh -c "PGPASSWORD='$db_pass' pg_isready -h '$db_host' -U '$db_user' -d '$db_name' -q" \
+        2>/dev/null; echo $?)
+      if [[ "$pg_rc" -ne 0 ]]; then
+        reach_status="fail"
+        reach_reason="pg_isready returned non-zero ($pg_rc) — Aurora may be unreachable"
+        overall="fail"
+      else
+        pg_host_port="$db_host:5432"
+      fi
+    else
+      reach_status="warn"
+      reach_reason="no running policies pod found to exec pg_isready — skipped"
+      overall=$(merge_status "$overall" "warn")
+    fi
+  else
+    reach_status="warn"
+    reach_reason="db host unknown (secret missing or unreadable) — skipped"
+    overall=$(merge_status "$overall" "warn")
+  fi
+
+  checks=$(jq -n --argjson a "$checks" \
+    --arg st "$reach_status" --arg ep "$pg_host_port" --arg re "$reach_reason" \
+    '$a + [{check:"reachability", endpoint:$ep, status:$st,
+             reason:(if $re=="" then null else $re end)}]')
+
+  # ── 2d. Connection pool metrics (Quarkus /q/metrics if available) ──
+  local pool_status="pass" pool_reason="" active_conns="null" max_conns="null"
+  local metrics_pod
+  metrics_pod=$(kubectl get pods -n "$NAMESPACE" \
+    -l "nirmata.io/component=policies" \
+    --field-selector status.phase=Running \
+    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+
+  if [[ -n "$metrics_pod" ]]; then
+    local metrics_raw
+    metrics_raw=$(kubectl exec "$metrics_pod" -n "$NAMESPACE" -- \
+      sh -c "curl -sf http://localhost:9000/q/metrics 2>/dev/null || curl -sf http://localhost:8080/q/metrics 2>/dev/null" \
+      2>/dev/null || true)
+
+    if [[ -n "$metrics_raw" ]]; then
+      active_conns=$(echo "$metrics_raw" | \
+        grep 'agroal_pool_active_count{.*timescaledb[^_]' | \
+        awk '{print $NF}' | head -1)
+      max_conns=$(echo "$metrics_raw" | \
+        grep 'agroal_pool_max_used_count{.*timescaledb[^_]' | \
+        awk '{print $NF}' | head -1)
+      [[ -z "$active_conns" ]] && active_conns="null"
+      [[ -z "$max_conns"    ]] && max_conns="null"
+
+      # Warn if active connections > 80% of pool size (default max=12)
+      if [[ "$active_conns" != "null" ]] && \
+         awk "BEGIN{exit !($active_conns > 9)}"; then
+        pool_status="warn"
+        pool_reason="active connections ($active_conns) > 75% of pool — consider increasing NIRMATA_TIMESCALEDB_MAX_POOL_SIZE"
+        overall=$(merge_status "$overall" "warn")
+      fi
+    else
+      pool_status="warn"
+      pool_reason="metrics endpoint unreachable — pool stats unavailable"
+      overall=$(merge_status "$overall" "warn")
+    fi
+  else
+    pool_status="warn"
+    pool_reason="no running policies pod — pool stats skipped"
+    overall=$(merge_status "$overall" "warn")
+  fi
+
+  checks=$(jq -n --argjson a "$checks" \
+    --arg     st "$pool_status" \
+    --argjson ac "${active_conns:-null}" \
+    --argjson mx "${max_conns:-null}" \
+    --arg     re "$pool_reason" \
+    '$a + [{check:"connection_pool", active_connections:$ac, max_connections:$mx,
+             status:$st, reason:(if $re=="" then null else $re end)}]')
+
+  jq -n \
+    --arg  s  "$overall" \
+    --arg  sn "$AURORA_SECRET_NAME" \
+    --arg  h  "${db_host:-unknown}" \
+    --arg  db "${db_name:-unknown}" \
+    --argjson c "$checks" \
+    '{check:"aurora_postgres", status:$s,
+      host:$h, database:$db, secret:$sn, sub_checks:$c}'
+}
+
+# ── 2e. PER-CLUSTER REPORT BREAKDOWN ───────────────────────
+# Queries policyreportresult table in Aurora to show how many
+# report results each cluster has written in the last 24h and total.
+check_cluster_report_counts() {
+  log "Checking per-cluster report counts in Aurora..."
+  local overall="pass"
+
+  # Need secret creds
+  local secret_raw
+  secret_raw=$(kubectl get secret "$AURORA_SECRET_NAME" -n "$NAMESPACE" -o json 2>/dev/null || true)
+  if [[ -z "$secret_raw" ]]; then
+    jq -n '{check:"cluster_report_counts", status:"fail",
+            reason:"aurora secret not found — skipping cluster report query"}'
     return
   fi
 
-  local desired ready overall="pass" items="[]"
-  desired=$(echo "$raw" | jq '.spec.replicas // 3')
-  ready=$(echo "$raw"   | jq '.status.readyReplicas // 0')
-  [[ "$ready" -lt "$desired" ]] && overall="fail"
+  local db_host db_name db_user db_pass
+  db_host=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_HOST // ""' | base64 -d 2>/dev/null || true)
+  db_name=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_NAME // ""' | base64 -d 2>/dev/null || true)
+  db_user=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_USERNAME // ""' | base64 -d 2>/dev/null || true)
+  db_pass=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_PASSWORD // ""' | base64 -d 2>/dev/null || true)
 
-  local pods
-  pods=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/name=etcd" -o json 2>/dev/null)
-  if [[ -z "$pods" || "$(echo "$pods" | jq '.items | length')" -eq 0 ]]; then
-    pods=$(kubectl get pods -n "$NAMESPACE" -l "app=kyverno-etcd" -o json 2>/dev/null \
-           || echo '{"items":[]}')
+  if [[ -z "$db_host" || -z "$db_name" ]]; then
+    jq -n '{check:"cluster_report_counts", status:"warn",
+            reason:"aurora credentials incomplete — skipping cluster report query"}'
+    return
   fi
 
-  local pod_names
-  pod_names=$(echo "$pods" | jq -r '.items[].metadata.name')
+  # Find exec pod
+  local exec_pod
+  exec_pod=$(kubectl get pods -n "$NAMESPACE" \
+    -l "nirmata.io/component=policies" \
+    --field-selector status.phase=Running \
+    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
 
-  while IFS= read -r pod; do
-    [[ -z "$pod" ]] && continue
-    local mem_raw="" mem_mi pod_status="pass" reason=""
-    mem_raw=$(kubectl top pod "$pod" -n "$NAMESPACE" --no-headers 2>/dev/null \
-              | awk '{print $3}' || true)
+  if [[ -z "$exec_pod" ]]; then
+    jq -n '{check:"cluster_report_counts", status:"warn",
+            reason:"no running policies pod found — cannot query Aurora"}'
+    return
+  fi
 
-    if [[ -z "$mem_raw" ]]; then
-      mem_mi="null"
-    elif [[ "$mem_raw" == *Gi ]]; then
-      mem_mi=$(awk "BEGIN{printf \"%d\", ${mem_raw%Gi}*1024}")
-    else
-      mem_mi="${mem_raw%Mi}"
+  # SQL: per-cluster report result counts — total and last 24h
+  # policyreportresult.cluster_id groups results per cluster
+  # created_on is epoch-millis
+  local sql
+  sql=$(cat <<'SQL'
+SELECT
+  COALESCE(cluster_id, 'unknown') AS cluster_id,
+  COUNT(*)                        AS total_results,
+  COUNT(*) FILTER (
+    WHERE created_on >= EXTRACT(EPOCH FROM NOW() - INTERVAL '24 hours') * 1000
+  )                               AS results_last_24h,
+  MAX(created_on)                 AS last_result_epoch_ms
+FROM policyreportresult
+WHERE cluster_id IS NOT NULL
+GROUP BY cluster_id
+ORDER BY total_results DESC
+LIMIT 50;
+SQL
+)
+
+  local query_out
+  query_out=$(kubectl exec "$exec_pod" -n "$NAMESPACE" -- \
+    sh -c "PGPASSWORD='$db_pass' psql -h '$db_host' -U '$db_user' -d '$db_name' \
+           -t -A -F '|' -c \"$sql\"" 2>/dev/null || true)
+
+  if [[ -z "$query_out" ]]; then
+    jq -n '{check:"cluster_report_counts", status:"warn",
+            reason:"query returned no results — psql may not be available in pod or no data yet"}'
+    return
+  fi
+
+  # Parse pipe-delimited output into JSON
+  local clusters="[]" now_epoch
+  now_epoch=$(date +%s)
+
+  while IFS='|' read -r cluster_id total last24h last_ms; do
+    [[ -z "$cluster_id" ]] && continue
+    local last_seen="null"
+    if [[ "$last_ms" =~ ^[0-9]+$ ]]; then
+      local last_epoch=$(( last_ms / 1000 ))
+      local hours_ago=$(( (now_epoch - last_epoch) / 3600 ))
+      last_seen="${hours_ago}h ago"
     fi
 
-    if [[ "$mem_mi" != "null" ]]; then
-      if   [[ "$mem_mi" -gt 1500 ]]; then
-        pod_status="fail"; reason="memory ${mem_raw} exceeds 1500Mi threshold"; overall="fail"
-      elif [[ "$mem_mi" -gt 1000 ]]; then
-        pod_status="warn"; reason="memory ${mem_raw} approaching limit"
-        overall=$(merge_status "$overall" "warn")
-      fi
+    local c_status="pass"
+    # Warn if a cluster has written zero results in last 24h but has total > 0
+    if [[ "$last24h" -eq 0 && "$total" -gt 0 ]]; then
+      c_status="warn"
+      overall=$(merge_status "$overall" "warn")
     fi
 
-    items=$(jq -n \
-      --argjson a "$items" --arg pod "$pod" \
-      --arg st "$pod_status" \
-      --argjson mem "${mem_mi:-null}" \
-      --arg re "$reason" \
-      '$a + [{pod:$pod, status:$st, memory_mi:$mem,
-               reason:(if $re=="" then null else $re end)}]')
-  done <<< "$pod_names"
+    clusters=$(jq -n \
+      --argjson a  "$clusters" \
+      --arg     ci "$cluster_id" \
+      --argjson t  "${total:-0}" \
+      --argjson l  "${last24h:-0}" \
+      --arg     ls "$last_seen" \
+      --arg     st "$c_status" \
+      '$a + [{cluster_id:$ci, total_results:$t,
+               results_last_24h:$l, last_result:$ls, status:$st}]')
+  done <<< "$query_out"
+
+  local total_clusters total_results
+  total_clusters=$(jq 'length' <<< "$clusters")
+  total_results=$(jq '[.[].total_results] | add // 0' <<< "$clusters")
 
   jq -n \
-    --arg s "$overall" \
-    --argjson d "$desired" --argjson r "$ready" \
-    --argjson pods "$items" \
-    '{check:"etcd", status:$s, desired:$d, ready:$r, pods:$pods}'
+    --arg  s  "$overall" \
+    --argjson tc "$total_clusters" \
+    --argjson tr "$total_results" \
+    --argjson cl "$clusters" \
+    '{check:"cluster_report_counts", status:$s,
+      summary:{total_clusters:$tc, total_results:$tr},
+      clusters:$cl}'
 }
 
 # ── 3. WEBHOOKS ───────────────────────────────────────────
@@ -592,15 +797,16 @@ format_html() {
     def icon: if . == "pass" then "✅" elif . == "warn" then "⚠️" else "❌" end;
     def cls:  if . == "pass" then "pass" elif . == "warn" then "warn" else "fail" end;
 
-    (.checks[] | select(.check == "pods"))           as $pods  |
-    (.checks[] | select(.check == "etcd"))           as $etcd  |
-    (.checks[] | select(.check == "webhooks"))       as $wh    |
-    (.checks[] | select(.check == "tls_certs"))      as $certs |
-    (.checks[] | select(.check == "crds"))           as $crds  |
-    (.checks[] | select(.check == "policies"))       as $pol   |
-    (.checks[] | select(.check == "policy_reports")) as $rep   |
-    (.checks[] | select(.check == "ha"))             as $ha    |
-    (.checks[] | select(.check == "events"))         as $ev    |
+    (.checks[] | select(.check == "pods"))                 as $pods   |
+    (.checks[] | select(.check == "aurora_postgres"))       as $aurora |
+    (.checks[] | select(.check == "cluster_report_counts")) as $crc    |
+    (.checks[] | select(.check == "webhooks"))              as $wh     |
+    (.checks[] | select(.check == "tls_certs"))             as $certs  |
+    (.checks[] | select(.check == "crds"))                  as $crds   |
+    (.checks[] | select(.check == "policies"))              as $pol    |
+    (.checks[] | select(.check == "policy_reports"))        as $rep    |
+    (.checks[] | select(.check == "ha"))                    as $ha     |
+    (.checks[] | select(.check == "events"))                as $ev     |
 
     ([$pods.deployments[] | select(.status=="pass")] | length) as $pods_ok |
     ($pods.deployments | length)                               as $pods_tot |
@@ -609,34 +815,42 @@ format_html() {
     ($wh.configurations // [] | map(.timeout_warnings // 0) | add // 0)         as $tw |
     ($wh.configurations // [] | map(.failure_policy_fail_count // 0) | add // 0) as $fp |
     ($ha.deployments // [] | map(select(.name | test("admission"))) | .[0].replicas // 0) as $adm_r |
+    ($aurora.sub_checks // [] | map(select(.check=="reachability")) | .[0].endpoint // "unknown") as $aep |
+    ($crc.summary.total_clusters // 0)  as $n_clusters |
+    ($crc.summary.total_results // 0)   as $n_results  |
 
     [
-      {n:"pods",           s:$pods.status,
+      {n:"pods",                  s:$pods.status,
        v:(($pods_ok|tostring)+"/"+($pods_tot|tostring)+" deployments ready")},
-      {n:"etcd",           s:$etcd.status,
-       v:(if $etcd.reason then $etcd.reason
-          else ($etcd.ready|tostring)+"/"+($etcd.desired|tostring)+" replicas" +
-               (if ($etcd.pods | map(select(.memory_mi!=null)) | length)>0
-                then " · max "+([$etcd.pods[].memory_mi//0]|max|tostring)+"Mi" else "" end) end)},
-      {n:"webhooks",       s:$wh.status,
+      {n:"aurora_postgres",       s:$aurora.status,
+       v:($aurora.host+" / "+$aurora.database +
+          (if $aep != "unknown" then " · reachable" else " · "+($aurora.reason // "check sub_checks") end) +
+          (($aurora.sub_checks // [] | map(select(.check=="connection_pool" and .active_connections != null))
+            | if length > 0 then " · pool: "+(.[0].active_connections|tostring)+" active" else "" end)))},
+      {n:"cluster_reports",       s:$crc.status,
+       v:(($n_clusters|tostring)+" clusters · "+($n_results|tostring)+" total results" +
+          (if ($crc.clusters // [] | map(select(.status=="warn")) | length) > 0
+           then " · ⚠️ "+($crc.clusters | map(select(.status=="warn")) | length | tostring)+" clusters with no recent activity"
+           else "" end))},
+      {n:"webhooks",              s:$wh.status,
        v:(($wh.configurations|length|tostring)+" configs" +
           (if $tw>0 then " · "+($tw|tostring)+" timeout warning(s)" else "" end) +
           (if $fp>0 then " · "+($fp|tostring)+" failurePolicy=Fail" else "" end))},
-      {n:"tls_certs",      s:$certs.status,
+      {n:"tls_certs",             s:$certs.status,
        v:(if $certs.reason then $certs.reason
           else ($certs.certs|length|tostring)+" cert(s) · min "+([$certs.certs[].days_remaining]|min|tostring)+" days remaining" end)},
-      {n:"crds",           s:$crds.status,
+      {n:"crds",                  s:$crds.status,
        v:(($crds_ok|tostring)+"/"+($crds_tot|tostring)+" established")},
-      {n:"policies",       s:$pol.status,
+      {n:"policies",              s:$pol.status,
        v:(($pol.summary.total|tostring)+" total · "+($pol.summary.audit|tostring)+" audit / "+($pol.summary.enforce|tostring)+" enforce"+
           (if $pol.summary.error>0 then " · "+($pol.summary.error|tostring)+" error(s)" else "" end)+
           (if $pol.summary.exceptions>0 then " · "+($pol.summary.exceptions|tostring)+" exception(s)" else "" end))},
-      {n:"policy_reports", s:$rep.status,
+      {n:"policy_reports",        s:$rep.status,
        v:("✅ "+($rep.summary.pass|tostring)+" pass  ❌ "+($rep.summary.fail|tostring)+" fail  🔴 "+($rep.summary.error|tostring)+" error"+
           (if $rep.summary.stale>0 then " · "+($rep.summary.stale|tostring)+" stale" else "" end))},
-      {n:"ha",             s:$ha.status,
+      {n:"ha",                    s:$ha.status,
        v:("admission: "+($adm_r|tostring)+" replica(s) · PDB: "+($ha.pod_disruption_budgets.count|tostring))},
-      {n:"events",         s:$ev.status,
+      {n:"events",                s:$ev.status,
        v:(($ev.warnings_last_1h|tostring)+" warnings in last 1h (total: "+($ev.total_warnings|tostring)+")")}
     ] |
     .[] |
@@ -652,16 +866,29 @@ format_html() {
     "<tr class=\"\(.status)\"><td><code>\(.name)</code></td><td>\(.desired)</td><td>\(.ready)</td><td>\(.max_restarts // 0)</td><td>\(.crashloop_containers // 0)</td><td>\(.oomkilled_recent // 0)</td><td>\(.reason // "—")</td></tr>"
   ' <<< "$report")
 
-  # Etcd table
-  local etcd_rows
-  etcd_rows=$(jq -r '
-    .checks[] | select(.check=="etcd") |
-    if .pods then
-      .pods[] |
-      "<tr class=\"\(.status)\"><td><code>\(.pod)</code></td><td>\(.memory_mi // "N/A")</td><td>\(.reason // "—")</td></tr>"
+  # Aurora sub-checks table
+  local aurora_rows
+  aurora_rows=$(jq -r '
+    .checks[] | select(.check=="aurora_postgres") |
+    (.host + " / " + .database) as $ep |
+    .sub_checks[] |
+    "<tr class=\"\(.status)\"><td>\(.check)</td><td>\($ep)</td><td>\(.active_connections // "—")</td><td>\(.reason // "—")</td></tr>"
+  ' <<< "$report")
+
+  # Cluster report counts table
+  local cluster_rows cluster_summary
+  cluster_rows=$(jq -r '
+    .checks[] | select(.check=="cluster_report_counts") |
+    if .clusters then
+      .clusters[] |
+      "<tr class=\"\(.status)\"><td><code>\(.cluster_id)</code></td><td>\(.total_results)</td><td>\(.results_last_24h)</td><td>\(.last_result // "—")</td></tr>"
     else
-      "<tr class=\"fail\"><td colspan=\"3\">\(.reason // "not found")</td></tr>"
+      "<tr><td colspan=\"4\">\(.reason // "No data")</td></tr>"
     end
+  ' <<< "$report")
+  cluster_summary=$(jq -r '
+    .checks[] | select(.check=="cluster_report_counts") |
+    "Total clusters: \(.summary.total_clusters // 0)  ·  Total results: \(.summary.total_results // 0)"
   ' <<< "$report")
 
   # Webhooks table
@@ -841,16 +1068,35 @@ ${pods_rows}
     </div>
   </div>
 
-  <!-- 2. Etcd -->
+  <!-- 2. Aurora PostgreSQL -->
   <div class="section">
     <div class="section-header">
-      <span>$(status_badge "$(jq -r '.checks[]|select(.check=="etcd")|.status' <<< "$report")")</span>
-      <h2>etcd (Enterprise)</h2>
+      <span>$(status_badge "$(jq -r '.checks[]|select(.check=="aurora_postgres")|.status' <<< "$report")")</span>
+      <h2>Aurora PostgreSQL (TimescaleDB)</h2>
+    </div>
+    <div class="summary-bar">
+      $(jq -r '.checks[]|select(.check=="aurora_postgres")
+        | "Host: \(.host)  ·  Database: \(.database)  ·  Secret: \(.secret)"' <<< "$report")
     </div>
     <div class="section-body">
       <table>
-        <tr><th>Pod</th><th>Memory (Mi)</th><th>Reason</th></tr>
-${etcd_rows}
+        <tr><th>Sub-check</th><th>Endpoint</th><th>Active Connections</th><th>Reason</th></tr>
+${aurora_rows}
+      </table>
+    </div>
+  </div>
+
+  <!-- 2b. Per-cluster report counts -->
+  <div class="section">
+    <div class="section-header">
+      <span>$(status_badge "$(jq -r '.checks[]|select(.check=="cluster_report_counts")|.status' <<< "$report")")</span>
+      <h2>Per-Cluster Report Counts (Aurora)</h2>
+    </div>
+    <div class="summary-bar">${cluster_summary}</div>
+    <div class="section-body">
+      <table>
+        <tr><th>Cluster ID</th><th>Total Results</th><th>Results (last 24h)</th><th>Last Result</th></tr>
+${cluster_rows:-<tr><td colspan="4" style="color:#64748b;text-align:center;padding:16px">No cluster data available</td></tr>}
       </table>
     </div>
   </div>
@@ -975,11 +1221,12 @@ HTML
 main() {
   log "Enterprise Kyverno health check — namespace: $NAMESPACE"
 
-  local pods_r etcd_r webhooks_r certs_r crds_r \
+  local pods_r aurora_r cluster_counts_r webhooks_r certs_r crds_r \
         policies_r reports_r ha_r events_r
 
   pods_r=$(check_pods)
-  etcd_r=$(check_etcd)
+  aurora_r=$(check_aurora)
+  cluster_counts_r=$(check_cluster_report_counts)
   webhooks_r=$(check_webhooks)
   certs_r=$(check_tls_certs)
   crds_r=$(check_crds)
@@ -989,7 +1236,7 @@ main() {
   events_r=$(check_events)
 
   local overall="pass"
-  for r in "$pods_r" "$etcd_r" "$webhooks_r" "$certs_r" \
+  for r in "$pods_r" "$aurora_r" "$cluster_counts_r" "$webhooks_r" "$certs_r" \
             "$crds_r" "$policies_r" "$reports_r" "$ha_r" "$events_r"; do
     local st; st=$(echo "$r" | jq -r '.status')
     overall=$(merge_status "$overall" "$st")
@@ -1000,21 +1247,22 @@ main() {
     --arg  ts   "$TIMESTAMP" \
     --arg  ns   "$NAMESPACE" \
     --arg  os   "$overall" \
-    --argjson pods     "$pods_r" \
-    --argjson etcd     "$etcd_r" \
-    --argjson webhooks "$webhooks_r" \
-    --argjson certs    "$certs_r" \
-    --argjson crds     "$crds_r" \
-    --argjson policies "$policies_r" \
-    --argjson reports  "$reports_r" \
-    --argjson ha       "$ha_r" \
-    --argjson events   "$events_r" \
+    --argjson pods           "$pods_r" \
+    --argjson aurora         "$aurora_r" \
+    --argjson cluster_counts "$cluster_counts_r" \
+    --argjson webhooks       "$webhooks_r" \
+    --argjson certs          "$certs_r" \
+    --argjson crds           "$crds_r" \
+    --argjson policies       "$policies_r" \
+    --argjson reports        "$reports_r" \
+    --argjson ha             "$ha_r" \
+    --argjson events         "$events_r" \
     '{
       report:         "enterprise-kyverno-health",
       generated_at:  $ts,
       namespace:      $ns,
       overall_status: $os,
-      checks: [$pods, $etcd, $webhooks, $certs, $crds,
+      checks: [$pods, $aurora, $cluster_counts, $webhooks, $certs, $crds,
                $policies, $reports, $ha, $events]
     }')
 
