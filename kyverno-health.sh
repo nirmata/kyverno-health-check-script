@@ -21,6 +21,13 @@ NAMESPACE="kyverno"
 HTML_MODE=false
 CERT_WARN_DAYS="${CERT_WARN_DAYS:-30}"
 AURORA_SECRET_NAME="${AURORA_SECRET_NAME:-timescaledb}"
+# Namespace where the Aurora secret lives and where temp psql pods are spawned.
+# policies-service runs in a different namespace (e.g. "prod") that has network
+# access to Aurora — set this to match your deployment.
+POLICIES_NAMESPACE="${POLICIES_NAMESPACE:-${NAMESPACE}}"
+# Schema used by policies-service (nirmata.timescale.schema.name).
+# Pattern: policies-<env>  e.g. policies-prod, policies-staging
+AURORA_SCHEMA="${AURORA_SCHEMA:-public}"
 TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 for _arg in "$@"; do
@@ -42,6 +49,25 @@ merge_status() {
     warn) [[ "$new" == "fail" ]] && echo "fail" || echo "warn" ;;
     pass) echo "$new" ;;
   esac
+}
+
+# ── shared: temp postgres pod ──────────────────────────────
+# Spins up a postgres:16-alpine pod in POLICIES_NAMESPACE, runs SQL,
+# streams stdout, then self-deletes (--rm). Times out after 60s.
+# Usage: _psql_pod <label> <host> <user> <pass> <db> <sql>
+_psql_pod() {
+  local label="$1" host="$2" user="$3" pass="$4" db="$5" sql="$6"
+  local pod="kyverno-hlth-${label}-$$"
+  timeout 60 kubectl run "$pod" \
+    --rm --restart=Never --image=postgres:16-alpine \
+    --namespace="$POLICIES_NAMESPACE" \
+    --env="PGPASSWORD=$pass" \
+    -i --quiet \
+    -- psql -h "$host" -U "$user" -d "$db" \
+       -t -A -F'|' \
+       -c "SET search_path TO \"$AURORA_SCHEMA\",public;" \
+       -c "$sql" \
+    2>/dev/null
 }
 
 # ── 1. DEPLOYMENTS ────────────────────────────────────────
@@ -120,21 +146,21 @@ check_pods() {
 }
 
 # ── 2. AURORA / TIMESCALEDB ────────────────────────────────
-# Reads creds from the K8s secret (default: "timescaledb") and runs
-# pg_isready + a lightweight SQL check via kubectl exec into the
-# policies-service pod (avoids needing network access from the host).
+# Reads creds from the K8s secret, spins up a temp postgres:16-alpine
+# pod in POLICIES_NAMESPACE (which has network access to Aurora) to run
+# pg_isready and pg_stat_activity — no exec into application pods needed.
 check_aurora() {
   log "Checking Aurora / TimescaleDB..."
   local overall="pass" checks="[]"
 
   # ── 2a. Secret exists and has all required keys ──
   local secret_raw
-  secret_raw=$(kubectl get secret "$AURORA_SECRET_NAME" -n "$NAMESPACE" -o json 2>/dev/null || true)
+  secret_raw=$(kubectl get secret "$AURORA_SECRET_NAME" -n "$POLICIES_NAMESPACE" -o json 2>/dev/null || true)
 
   local secret_status="pass" secret_reason=""
   if [[ -z "$secret_raw" ]]; then
     secret_status="fail"
-    secret_reason="secret '$AURORA_SECRET_NAME' not found in namespace $NAMESPACE"
+    secret_reason="secret '$AURORA_SECRET_NAME' not found in namespace $POLICIES_NAMESPACE"
     overall="fail"
   else
     local missing_keys=""
@@ -155,51 +181,36 @@ check_aurora() {
     '$a + [{check:"secret", secret_name:$sn, status:$st,
              reason:(if $re=="" then null else $re end)}]')
 
-  # ── 2b. Extract connection details (base64-decode from secret) ──
+  # ── 2b. Extract connection details ──
   local db_host db_name db_user db_pass
   db_host=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_HOST // ""' | base64 -d 2>/dev/null || true)
   db_name=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_NAME // ""' | base64 -d 2>/dev/null || true)
   db_user=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_USERNAME // ""' | base64 -d 2>/dev/null || true)
   db_pass=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_PASSWORD // ""' | base64 -d 2>/dev/null || true)
 
-  # ── 2c. Reachability — pg_isready via exec into policies pod ──
+  # ── 2c. Reachability — pg_isready via temp postgres pod ──
   local reach_status="pass" reach_reason="" pg_host_port=""
   if [[ -n "$db_host" ]]; then
-    # Find a running policies-service pod to exec into
-    local exec_pod
-    exec_pod=$(kubectl get pods -n "$NAMESPACE" \
-      -l "app.kubernetes.io/name=policies,app.kubernetes.io/component=policies" \
-      --field-selector status.phase=Running \
-      -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-
-    # Fallback: any pod that has psql or pg_isready
-    if [[ -z "$exec_pod" ]]; then
-      exec_pod=$(kubectl get pods -n "$NAMESPACE" \
-        -l "nirmata.io/component=policies" \
-        --field-selector status.phase=Running \
-        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-    fi
-
-    if [[ -n "$exec_pod" ]]; then
-      local pg_rc
-      pg_rc=$(kubectl exec "$exec_pod" -n "$NAMESPACE" -- \
-        sh -c "PGPASSWORD='$db_pass' pg_isready -h '$db_host' -U '$db_user' -d '$db_name' -q" \
-        2>/dev/null; echo $?)
-      if [[ "$pg_rc" -ne 0 ]]; then
-        reach_status="fail"
-        reach_reason="pg_isready returned non-zero ($pg_rc) — Aurora may be unreachable"
-        overall="fail"
-      else
-        pg_host_port="$db_host:5432"
-      fi
+    local pod="kyverno-hlth-pgready-$$"
+    local pg_out
+    pg_out=$(timeout 60 kubectl run "$pod" \
+      --rm --restart=Never --image=postgres:16-alpine \
+      --namespace="$POLICIES_NAMESPACE" \
+      --env="PGPASSWORD=$db_pass" \
+      -i --quiet \
+      -- pg_isready -h "$db_host" -U "$db_user" -d "$db_name" -q \
+      2>/dev/null; echo "rc=$?")
+    local pg_rc="${pg_out##*rc=}"
+    if [[ "$pg_rc" -ne 0 ]]; then
+      reach_status="fail"
+      reach_reason="pg_isready failed (rc=$pg_rc) — Aurora may be unreachable from $POLICIES_NAMESPACE"
+      overall="fail"
     else
-      reach_status="warn"
-      reach_reason="no running policies pod found to exec pg_isready — skipped"
-      overall=$(merge_status "$overall" "warn")
+      pg_host_port="$db_host:5432"
     fi
   else
     reach_status="warn"
-    reach_reason="db host unknown (secret missing or unreadable) — skipped"
+    reach_reason="db host unknown (secret missing or unreadable)"
     overall=$(merge_status "$overall" "warn")
   fi
 
@@ -208,54 +219,47 @@ check_aurora() {
     '$a + [{check:"reachability", endpoint:$ep, status:$st,
              reason:(if $re=="" then null else $re end)}]')
 
-  # ── 2d. Connection pool metrics (Quarkus /q/metrics if available) ──
-  local pool_status="pass" pool_reason="" active_conns="null" max_conns="null"
-  local metrics_pod
-  metrics_pod=$(kubectl get pods -n "$NAMESPACE" \
-    -l "nirmata.io/component=policies" \
-    --field-selector status.phase=Running \
-    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+  # ── 2d. Connection pool — query pg_stat_activity via temp pod ──
+  # Shows real server-side connection counts; no reliance on app metrics.
+  local pool_status="pass" pool_reason="" active_conns="null" idle_conns="null" total_conns="null"
+  if [[ -n "$db_host" && "$reach_status" == "pass" ]]; then
+    local pool_sql="SELECT
+      count(*) FILTER (WHERE state='active') AS active,
+      count(*) FILTER (WHERE state='idle')   AS idle,
+      count(*)                               AS total
+    FROM pg_stat_activity WHERE datname=current_database();"
 
-  if [[ -n "$metrics_pod" ]]; then
-    local metrics_raw
-    metrics_raw=$(kubectl exec "$metrics_pod" -n "$NAMESPACE" -- \
-      sh -c "curl -sf http://localhost:9000/q/metrics 2>/dev/null || curl -sf http://localhost:8080/q/metrics 2>/dev/null" \
-      2>/dev/null || true)
-
-    if [[ -n "$metrics_raw" ]]; then
-      active_conns=$(echo "$metrics_raw" | \
-        grep 'agroal_pool_active_count{.*timescaledb[^_]' | \
-        awk '{print $NF}' | head -1)
-      max_conns=$(echo "$metrics_raw" | \
-        grep 'agroal_pool_max_used_count{.*timescaledb[^_]' | \
-        awk '{print $NF}' | head -1)
-      [[ -z "$active_conns" ]] && active_conns="null"
-      [[ -z "$max_conns"    ]] && max_conns="null"
-
-      # Warn if active connections > 80% of pool size (default max=12)
-      if [[ "$active_conns" != "null" ]] && \
-         awk "BEGIN{exit !($active_conns > 9)}"; then
+    local pool_out
+    pool_out=$(_psql_pod "pool" "$db_host" "$db_user" "$db_pass" "$db_name" "$pool_sql" || true)
+    if [[ -n "$pool_out" ]]; then
+      IFS='|' read -r active_conns idle_conns total_conns <<< "$pool_out"
+      active_conns="${active_conns// /}"
+      idle_conns="${idle_conns// /}"
+      total_conns="${total_conns// /}"
+      # Warn if total > 80 (Aurora default max_connections is typically 100–1000)
+      if [[ "$total_conns" =~ ^[0-9]+$ && "$total_conns" -gt 80 ]]; then
         pool_status="warn"
-        pool_reason="active connections ($active_conns) > 75% of pool — consider increasing NIRMATA_TIMESCALEDB_MAX_POOL_SIZE"
+        pool_reason="$total_conns total connections — check Aurora max_connections parameter"
         overall=$(merge_status "$overall" "warn")
       fi
     else
       pool_status="warn"
-      pool_reason="metrics endpoint unreachable — pool stats unavailable"
+      pool_reason="could not query pg_stat_activity — temp pod may lack permission"
       overall=$(merge_status "$overall" "warn")
     fi
   else
     pool_status="warn"
-    pool_reason="no running policies pod — pool stats skipped"
-    overall=$(merge_status "$overall" "warn")
+    pool_reason="skipped — Aurora unreachable or host unknown"
   fi
 
   checks=$(jq -n --argjson a "$checks" \
     --arg     st "$pool_status" \
     --argjson ac "${active_conns:-null}" \
-    --argjson mx "${max_conns:-null}" \
+    --argjson ic "${idle_conns:-null}" \
+    --argjson tc "${total_conns:-null}" \
     --arg     re "$pool_reason" \
-    '$a + [{check:"connection_pool", active_connections:$ac, max_connections:$mx,
+    '$a + [{check:"connection_pool",
+             active_connections:$ac, idle_connections:$ic, total_connections:$tc,
              status:$st, reason:(if $re=="" then null else $re end)}]')
 
   jq -n \
@@ -263,21 +267,21 @@ check_aurora() {
     --arg  sn "$AURORA_SECRET_NAME" \
     --arg  h  "${db_host:-unknown}" \
     --arg  db "${db_name:-unknown}" \
+    --arg  pn "$POLICIES_NAMESPACE" \
     --argjson c "$checks" \
     '{check:"aurora_postgres", status:$s,
-      host:$h, database:$db, secret:$sn, sub_checks:$c}'
+      host:$h, database:$db, secret:$sn, policies_namespace:$pn, sub_checks:$c}'
 }
 
 # ── 2e. PER-CLUSTER REPORT BREAKDOWN ───────────────────────
-# Queries policyreportresult table in Aurora to show how many
-# report results each cluster has written in the last 24h and total.
+# Spins up a temp postgres:16-alpine pod in POLICIES_NAMESPACE and
+# queries policyreportresult to show per-cluster report result counts.
 check_cluster_report_counts() {
   log "Checking per-cluster report counts in Aurora..."
   local overall="pass"
 
-  # Need secret creds
   local secret_raw
-  secret_raw=$(kubectl get secret "$AURORA_SECRET_NAME" -n "$NAMESPACE" -o json 2>/dev/null || true)
+  secret_raw=$(kubectl get secret "$AURORA_SECRET_NAME" -n "$POLICIES_NAMESPACE" -o json 2>/dev/null || true)
   if [[ -z "$secret_raw" ]]; then
     jq -n '{check:"cluster_report_counts", status:"fail",
             reason:"aurora secret not found — skipping cluster report query"}'
@@ -296,47 +300,26 @@ check_cluster_report_counts() {
     return
   fi
 
-  # Find exec pod
-  local exec_pod
-  exec_pod=$(kubectl get pods -n "$NAMESPACE" \
-    -l "nirmata.io/component=policies" \
-    --field-selector status.phase=Running \
-    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-
-  if [[ -z "$exec_pod" ]]; then
-    jq -n '{check:"cluster_report_counts", status:"warn",
-            reason:"no running policies pod found — cannot query Aurora"}'
-    return
-  fi
-
-  # SQL: per-cluster report result counts — total and last 24h
-  # policyreportresult.cluster_id groups results per cluster
-  # created_on is epoch-millis
-  local sql
-  sql=$(cat <<'SQL'
-SELECT
-  COALESCE(cluster_id, 'unknown') AS cluster_id,
-  COUNT(*)                        AS total_results,
-  COUNT(*) FILTER (
-    WHERE created_on >= EXTRACT(EPOCH FROM NOW() - INTERVAL '24 hours') * 1000
-  )                               AS results_last_24h,
-  MAX(created_on)                 AS last_result_epoch_ms
-FROM policyreportresult
-WHERE cluster_id IS NOT NULL
-GROUP BY cluster_id
-ORDER BY total_results DESC
-LIMIT 50;
-SQL
-)
+  # policyreportresult.cluster_id groups by cluster; created_on is epoch-millis
+  local sql="SELECT
+    COALESCE(cluster_id, 'unknown') AS cluster_id,
+    COUNT(*)                        AS total_results,
+    COUNT(*) FILTER (
+      WHERE created_on >= EXTRACT(EPOCH FROM NOW() - INTERVAL '24 hours') * 1000
+    )                               AS results_last_24h,
+    MAX(created_on)                 AS last_result_epoch_ms
+  FROM policyreportresult
+  WHERE cluster_id IS NOT NULL
+  GROUP BY cluster_id
+  ORDER BY total_results DESC
+  LIMIT 50;"
 
   local query_out
-  query_out=$(kubectl exec "$exec_pod" -n "$NAMESPACE" -- \
-    sh -c "PGPASSWORD='$db_pass' psql -h '$db_host' -U '$db_user' -d '$db_name' \
-           -t -A -F '|' -c \"$sql\"" 2>/dev/null || true)
+  query_out=$(_psql_pod "clusterrpt" "$db_host" "$db_user" "$db_pass" "$db_name" "$sql" || true)
 
   if [[ -z "$query_out" ]]; then
     jq -n '{check:"cluster_report_counts", status:"warn",
-            reason:"query returned no results — psql may not be available in pod or no data yet"}'
+            reason:"query returned no results — temp pod may lack Aurora network access or no data yet"}'
     return
   fi
 
