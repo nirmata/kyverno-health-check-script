@@ -51,23 +51,35 @@ merge_status() {
   esac
 }
 
+# ── shared: cross-platform timeout ────────────────────────
+# macOS ships perl but not GNU timeout; Linux has timeout.
+_timeout() {
+  local secs="$1"; shift
+  if   command -v timeout  &>/dev/null; then timeout  "$secs" "$@"
+  elif command -v gtimeout &>/dev/null; then gtimeout "$secs" "$@"
+  else perl -e "alarm $secs; exec @ARGV or die" -- "$@"
+  fi
+}
+
 # ── shared: temp postgres pod ──────────────────────────────
 # Spins up a postgres:16-alpine pod in POLICIES_NAMESPACE, runs SQL,
-# streams stdout, then self-deletes (--rm). Times out after 60s.
+# streams stdout, then self-deletes (--rm). Times out after 90s.
 # Usage: _psql_pod <label> <host> <user> <pass> <db> <sql>
 _psql_pod() {
   local label="$1" host="$2" user="$3" pass="$4" db="$5" sql="$6"
   local pod="kyverno-hlth-${label}-$$"
-  timeout 60 kubectl run "$pod" \
+  # Combine SET + user SQL into one -c so psql emits no intermediate command tags.
+  # grep -v filters kubectl's "pod X deleted" line that some versions print to stdout.
+  # PGOPTIONS sets search_path at connect time — no SQL SET command, no output noise.
+  _timeout 90 kubectl run "$pod" \
     --rm --restart=Never --image=postgres:16-alpine \
     --namespace="$POLICIES_NAMESPACE" \
     --env="PGPASSWORD=$pass" \
-    -i --quiet \
+    --env="PGOPTIONS=-c search_path=\"$AURORA_SCHEMA\",public" \
+    -i \
     -- psql -h "$host" -U "$user" -d "$db" \
-       -t -A -F'|' \
-       -c "SET search_path TO \"$AURORA_SCHEMA\",public;" \
-       -c "$sql" \
-    2>/dev/null
+       -t -A -F'|' -c "$sql" \
+    2>/dev/null | grep -v "^pod "
 }
 
 # ── 1. DEPLOYMENTS ────────────────────────────────────────
@@ -188,22 +200,14 @@ check_aurora() {
   db_user=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_USERNAME // ""' | base64 -d 2>/dev/null || true)
   db_pass=$(echo "$secret_raw" | jq -r '.data.TIMESCALE_DB_PASSWORD // ""' | base64 -d 2>/dev/null || true)
 
-  # ── 2c. Reachability — pg_isready via temp postgres pod ──
+  # ── 2c. Reachability — SELECT 1 via temp postgres pod ──
   local reach_status="pass" reach_reason="" pg_host_port=""
   if [[ -n "$db_host" ]]; then
-    local pod="kyverno-hlth-pgready-$$"
-    local pg_out
-    pg_out=$(timeout 60 kubectl run "$pod" \
-      --rm --restart=Never --image=postgres:16-alpine \
-      --namespace="$POLICIES_NAMESPACE" \
-      --env="PGPASSWORD=$db_pass" \
-      -i --quiet \
-      -- pg_isready -h "$db_host" -U "$db_user" -d "$db_name" -q \
-      2>/dev/null; echo "rc=$?")
-    local pg_rc="${pg_out##*rc=}"
-    if [[ "$pg_rc" -ne 0 ]]; then
+    local probe_out
+    probe_out=$(_psql_pod "probe" "$db_host" "$db_user" "$db_pass" "$db_name" "SELECT 1;" 2>/dev/null || true)
+    if [[ "$probe_out" != "1" ]]; then
       reach_status="fail"
-      reach_reason="pg_isready failed (rc=$pg_rc) — Aurora may be unreachable from $POLICIES_NAMESPACE"
+      reach_reason="SELECT 1 failed — Aurora unreachable from $POLICIES_NAMESPACE (got: '${probe_out:-empty}')"
       overall="fail"
     else
       pg_host_port="$db_host:5432"
